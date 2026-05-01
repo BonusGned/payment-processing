@@ -1,7 +1,7 @@
+import contextlib
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
-from decimal import Decimal
 from typing import Any, Self
 
 from sqlalchemy import select, update
@@ -63,7 +63,7 @@ class SqlPaymentRepository(PaymentRepository):
     def _to_entity(model: PaymentModel) -> Payment:
         return Payment(
             id=model.id,
-            amount=Decimal(str(model.amount)),
+            amount=model.amount,
             currency=Currency(model.currency),
             description=model.description,
             metadata=model.metadata_ or {},
@@ -134,20 +134,29 @@ class SqlOutboxRepository(OutboxRepository):
 class SqlUnitOfWork(UnitOfWork):
     def __init__(self, session_factory: Callable[[], AsyncSession]) -> None:
         self._session_factory = session_factory
+        self._session: AsyncSession | None = None
 
     async def __aenter__(self) -> Self:
-        self._session: AsyncSession = self._session_factory()
+        self._session = self._session_factory()
         self.payments = SqlPaymentRepository(self._session)
         self.outbox = SqlOutboxRepository(self._session)
         return self
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        if exc_type:
-            await self.rollback()
-        await self._session.close()
+        if self._session is None:
+            return
+        try:
+            if exc_type is not None:
+                with contextlib.suppress(Exception):
+                    await self._session.rollback()
+        finally:
+            await self._session.close()
+            self._session = None
 
     async def commit(self) -> None:
+        assert self._session is not None, "UnitOfWork is not entered"
         await self._session.commit()
 
     async def rollback(self) -> None:
+        assert self._session is not None, "UnitOfWork is not entered"
         await self._session.rollback()

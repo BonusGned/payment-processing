@@ -3,14 +3,16 @@ import logging
 import random
 import uuid
 
+from sqlalchemy.exc import IntegrityError
+
 from src.application.dto import CreatePaymentRequest, PaymentCreatedResponse, PaymentResponse
+from src.config import settings
 from src.domain.entities import OutboxEvent, Payment, PaymentStatus
 from src.domain.ports import UnitOfWork, WebhookSender
 
 logger = logging.getLogger(__name__)
 
 PAYMENT_NEW_QUEUE = "payments.new"
-MAX_WEBHOOK_RETRIES = 3
 
 
 class CreatePaymentUseCase:
@@ -23,11 +25,7 @@ class CreatePaymentUseCase:
         async with self._uow:
             existing = await self._uow.payments.get_by_idempotency_key(idempotency_key)
             if existing:
-                return PaymentCreatedResponse(
-                    id=existing.id,
-                    status=existing.status,
-                    created_at=existing.created_at,
-                )
+                return self._to_response(existing)
 
             payment = Payment(
                 amount=request.amount,
@@ -38,14 +36,25 @@ class CreatePaymentUseCase:
                 metadata=request.metadata,
             )
             await self._uow.payments.save(payment)
-
-            outbox_event = OutboxEvent(
-                event_type="payment.created",
-                payload={"payment_id": str(payment.id)},
+            await self._uow.outbox.save(
+                OutboxEvent(
+                    event_type="payment.created",
+                    payload={"payment_id": str(payment.id)},
+                )
             )
-            await self._uow.outbox.save(outbox_event)
-            await self._uow.commit()
+            try:
+                await self._uow.commit()
+            except IntegrityError:
+                await self._uow.rollback()
+                racer = await self._uow.payments.get_by_idempotency_key(idempotency_key)
+                if racer is None:
+                    raise
+                return self._to_response(racer)
 
+        return self._to_response(payment)
+
+    @staticmethod
+    def _to_response(payment: Payment) -> PaymentCreatedResponse:
         return PaymentCreatedResponse(
             id=payment.id,
             status=payment.status,
@@ -88,21 +97,18 @@ class ProcessPaymentUseCase:
                 logger.error("Payment %s not found", payment_id)
                 return
             if payment.status != PaymentStatus.PENDING:
-                logger.info("Payment %s already processed (status: %s)", payment_id, payment.status)
+                logger.info("Payment %s already processed (status=%s)", payment_id, payment.status)
                 return
 
-        delay = random.uniform(2.0, 5.0)
-        await asyncio.sleep(delay)
+        await asyncio.sleep(random.uniform(2.0, 5.0))
 
-        success = random.random() < 0.9
-        if success:
+        if random.random() < 0.9:
             payment.mark_succeeded()
         else:
             payment.mark_failed()
 
         async with self._uow:
-            updated = await self._uow.payments.update_status(payment)
-            if not updated:
+            if not await self._uow.payments.update_status(payment):
                 logger.info("Payment %s already processed by another worker", payment_id)
                 return
             await self._uow.commit()
@@ -117,17 +123,19 @@ class ProcessPaymentUseCase:
             "currency": payment.currency.value,
             "processed_at": payment.processed_at.isoformat() if payment.processed_at else None,
         }
-        for attempt in range(MAX_WEBHOOK_RETRIES):
+        max_retries = settings.max_webhook_retries
+        for attempt in range(max_retries):
             if await self._webhook_sender.send(payment.webhook_url, payload):
                 logger.info("Webhook sent for payment %s", payment.id)
                 return
-            if attempt < MAX_WEBHOOK_RETRIES - 1:
-                backoff = 2**attempt
+            if attempt < max_retries - 1:
+                backoff = 2**attempt + random.uniform(0, 1)
                 logger.warning(
-                    "Webhook attempt %d failed for payment %s, retrying in %ds",
+                    "Webhook attempt %d/%d failed for payment %s, retrying in %.2fs",
                     attempt + 1,
+                    max_retries,
                     payment.id,
                     backoff,
                 )
                 await asyncio.sleep(backoff)
-        logger.error("All webhook attempts failed for payment %s", payment.id)
+        logger.error("All %d webhook attempts failed for payment %s", max_retries, payment.id)

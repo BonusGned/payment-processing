@@ -13,7 +13,7 @@ from src.infrastructure.database.models import OutboxModel, PaymentModel
 from src.infrastructure.database.repositories import SqlUnitOfWork
 from tests.fixtures import make_payment
 
-API_KEY = "test-key"
+API_KEY = "test-api-key-0123456789"
 
 
 @pytest.fixture
@@ -45,7 +45,7 @@ class TestCreatePayment:
                 "description": "Test payment",
                 "webhook_url": "https://example.com/webhook",
             },
-            headers={"Idempotency-Key": "test-key-1", "X-API-Key": API_KEY},
+            headers={"Idempotency-Key": "test-key-0001", "X-API-Key": API_KEY},
         )
         assert response.status_code == 202
         data = response.json()
@@ -56,7 +56,7 @@ class TestCreatePayment:
             row = await session.get(PaymentModel, uuid.UUID(data["id"]))
             assert row is not None
             assert row.amount == Decimal("100.00")
-            assert row.idempotency_key == "test-key-1"
+            assert row.idempotency_key == "test-key-0001"
 
             events = (
                 await session.execute(
@@ -72,7 +72,7 @@ class TestCreatePayment:
             "description": "Idempotent test",
             "webhook_url": "https://example.com/webhook",
         }
-        headers = {"Idempotency-Key": "idem-1", "X-API-Key": API_KEY}
+        headers = {"Idempotency-Key": "idem-0001", "X-API-Key": API_KEY}
 
         r1 = await client.post("/api/v1/payments", json=payload, headers=headers)
         r2 = await client.post("/api/v1/payments", json=payload, headers=headers)
@@ -80,6 +80,38 @@ class TestCreatePayment:
         assert r1.status_code == 202
         assert r2.status_code == 202
         assert r1.json()["id"] == r2.json()["id"]
+
+    async def test_create_payment_concurrent_same_key(self, client: AsyncClient) -> None:
+        import asyncio
+
+        payload = {
+            "amount": "25.00",
+            "currency": "USD",
+            "description": "Race test",
+            "webhook_url": "https://example.com/webhook",
+        }
+        headers = {"Idempotency-Key": "race-0001", "X-API-Key": API_KEY}
+
+        r1, r2 = await asyncio.gather(
+            client.post("/api/v1/payments", json=payload, headers=headers),
+            client.post("/api/v1/payments", json=payload, headers=headers),
+        )
+        assert r1.status_code == 202
+        assert r2.status_code == 202
+        assert r1.json()["id"] == r2.json()["id"]
+
+    async def test_create_payment_short_idempotency_key(self, client: AsyncClient) -> None:
+        response = await client.post(
+            "/api/v1/payments",
+            json={
+                "amount": "10.00",
+                "currency": "USD",
+                "description": "Short key",
+                "webhook_url": "https://example.com/webhook",
+            },
+            headers={"Idempotency-Key": "short", "X-API-Key": API_KEY},
+        )
+        assert response.status_code == 422
 
     async def test_create_payment_missing_idempotency_key(self, client: AsyncClient) -> None:
         response = await client.post(
@@ -103,7 +135,7 @@ class TestCreatePayment:
                 "description": "Invalid",
                 "webhook_url": "https://example.com/webhook",
             },
-            headers={"Idempotency-Key": "key-neg", "X-API-Key": API_KEY},
+            headers={"Idempotency-Key": "key-neg-0001", "X-API-Key": API_KEY},
         )
         assert response.status_code == 422
 
@@ -116,7 +148,7 @@ class TestCreatePayment:
                 "description": "Invalid currency",
                 "webhook_url": "https://example.com/webhook",
             },
-            headers={"Idempotency-Key": "key-gbp", "X-API-Key": API_KEY},
+            headers={"Idempotency-Key": "key-gbp-0001", "X-API-Key": API_KEY},
         )
         assert response.status_code == 422
 
@@ -158,7 +190,7 @@ class TestAuthentication:
         transport = ASGITransport(app=application)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             response = await client.get(f"/api/v1/payments/{uuid.uuid4()}")
-            assert response.status_code == 422
+            assert response.status_code == 401
 
     async def test_invalid_api_key(
         self, session_factory: async_sessionmaker[AsyncSession]
@@ -169,6 +201,6 @@ class TestAuthentication:
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             response = await client.get(
                 f"/api/v1/payments/{uuid.uuid4()}",
-                headers={"X-API-Key": "wrong-key"},
+                headers={"X-API-Key": "wrong-key-0000000"},
             )
-            assert response.status_code == 403
+            assert response.status_code == 401

@@ -1,13 +1,28 @@
+import ipaddress
+import socket
 import uuid
 from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Any
 
-from pydantic import BaseModel, Field, HttpUrl, UrlConstraints
+from pydantic import BaseModel, Field, HttpUrl, UrlConstraints, field_validator
 
+from src.config import settings
 from src.domain.entities import Currency, PaymentStatus
 
 WebhookUrl = Annotated[HttpUrl, UrlConstraints(allowed_schemes=["https"])]
+
+
+def _is_public_host(host: str) -> bool:
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return False
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            return False
+    return bool(infos)
 
 
 class CreatePaymentRequest(BaseModel):
@@ -16,6 +31,16 @@ class CreatePaymentRequest(BaseModel):
     description: str = Field(min_length=1, max_length=500)
     metadata: dict[str, Any] = Field(default_factory=dict)
     webhook_url: WebhookUrl
+
+    @field_validator("webhook_url")
+    @classmethod
+    def _forbid_private_hosts(cls, v: HttpUrl) -> HttpUrl:
+        if settings.allow_private_webhook_hosts:
+            return v
+        host = v.host or ""
+        if not _is_public_host(host):
+            raise ValueError("webhook_url must resolve to a public, non-reserved host")
+        return v
 
 
 class PaymentResponse(BaseModel):

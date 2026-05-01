@@ -50,7 +50,7 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://postgres:postgres@postgres:5432/payments}
       RABBITMQ_URL: ${RABBITMQ_URL:-amqp://guest:guest@rabbitmq:5672/}
-      API_KEY: ${API_KEY:-secret-api-key}
+      API_KEY: ${API_KEY:?API_KEY must be set (min 16 chars)}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -63,7 +63,7 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://postgres:postgres@postgres:5432/payments}
       RABBITMQ_URL: ${RABBITMQ_URL:-amqp://guest:guest@rabbitmq:5672/}
-      API_KEY: ${API_KEY:-secret-api-key}
+      API_KEY: ${API_KEY:?API_KEY must be set (min 16 chars)}
     depends_on:
       migrate:
         condition: service_completed_successfully

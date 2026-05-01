@@ -1,7 +1,7 @@
 import asyncio
-import json
 import logging
 import uuid
+from typing import Any
 
 from faststream import AckPolicy, FastStream
 from faststream.rabbit import (
@@ -14,7 +14,7 @@ from faststream.rabbit import (
 from src.application.use_cases import PAYMENT_NEW_QUEUE, ProcessPaymentUseCase
 from src.config import settings
 from src.infrastructure.database.repositories import SqlUnitOfWork
-from src.infrastructure.database.session import async_session_factory
+from src.infrastructure.database.session import async_session_factory, engine
 from src.infrastructure.messaging import RabbitMQPublisher
 from src.infrastructure.webhook import HttpWebhookSender
 
@@ -26,53 +26,40 @@ MAX_DELIVERY_ATTEMPTS = 3
 broker = RabbitBroker(settings.rabbitmq_url)
 app = FastStream(broker)
 
-dlx = RabbitExchange("payments.dlx", type=ExchangeType.DIRECT)
-dlq = RabbitQueue("payments.dlq", routing_key="payments.dlq")
+dlx = RabbitExchange("payments.dlx", type=ExchangeType.DIRECT, durable=True)
+dlq = RabbitQueue("payments.dlq", routing_key="payments.dlq", durable=True)
 
 payment_queue = RabbitQueue(
     PAYMENT_NEW_QUEUE,
+    durable=True,
     arguments={
         "x-dead-letter-exchange": "payments.dlx",
         "x-dead-letter-routing-key": "payments.dlq",
     },
 )
 
+_background_tasks: set[asyncio.Task[None]] = set()
+
 
 @broker.subscriber(payment_queue, ack_policy=AckPolicy.REJECT_ON_ERROR)
-async def process_payment_handler(body: str) -> None:
-    data = json.loads(body)
-    payment_id = uuid.UUID(data["payment_id"])
+async def process_payment_handler(body: dict[str, Any]) -> None:
+    try:
+        payment_id = uuid.UUID(body["payment_id"])
+    except (KeyError, ValueError, TypeError) as e:
+        logger.error("Malformed message rejected: %s body=%r", e, body)
+        return
 
-    for attempt in range(MAX_DELIVERY_ATTEMPTS):
-        try:
-            logger.info(
-                "Processing payment %s (attempt %d/%d)",
-                payment_id,
-                attempt + 1,
-                MAX_DELIVERY_ATTEMPTS,
-            )
-            uow = SqlUnitOfWork(async_session_factory)
-            webhook_sender = HttpWebhookSender()
-            use_case = ProcessPaymentUseCase(uow, webhook_sender)
-            await use_case.execute(payment_id)
-            logger.info("Payment %s processed", payment_id)
-            return
-        except Exception:
-            logger.exception(
-                "Attempt %d/%d failed for payment %s",
-                attempt + 1,
-                MAX_DELIVERY_ATTEMPTS,
-                payment_id,
-            )
-            if attempt < MAX_DELIVERY_ATTEMPTS - 1:
-                await asyncio.sleep(2**attempt)
-
-    raise RuntimeError(f"All {MAX_DELIVERY_ATTEMPTS} attempts failed for payment {payment_id}")
+    logger.info("Processing payment %s", payment_id)
+    uow = SqlUnitOfWork(async_session_factory)
+    webhook_sender = HttpWebhookSender()
+    use_case = ProcessPaymentUseCase(uow, webhook_sender)
+    await use_case.execute(payment_id)
+    logger.info("Payment %s processed", payment_id)
 
 
 @broker.subscriber(dlq, dlx)
-async def dlq_handler(body: str) -> None:
-    logger.error("Payment processing failed permanently, message moved to DLQ: %s", body)
+async def dlq_handler(body: dict[str, Any]) -> None:
+    logger.error("Payment processing failed permanently, DLQ: %s", body)
 
 
 async def outbox_relay() -> None:
@@ -92,6 +79,8 @@ async def outbox_relay() -> None:
                         if event.retries + 1 >= MAX_DELIVERY_ATTEMPTS:
                             await uow.outbox.mark_failed(event.id)
                 await uow.commit()
+        except asyncio.CancelledError:
+            raise
         except Exception:
             logger.exception("Outbox relay error")
         await asyncio.sleep(settings.outbox_poll_interval)
@@ -99,8 +88,19 @@ async def outbox_relay() -> None:
 
 @app.after_startup
 async def on_startup() -> None:
-    asyncio.create_task(outbox_relay())
+    task = asyncio.create_task(outbox_relay(), name="outbox-relay")
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
     logger.info("Outbox relay started")
+
+
+@app.on_shutdown
+async def on_shutdown() -> None:
+    for task in _background_tasks:
+        task.cancel()
+    await asyncio.gather(*_background_tasks, return_exceptions=True)
+    await engine.dispose()
+    logger.info("Worker shut down cleanly")
 
 
 if __name__ == "__main__":

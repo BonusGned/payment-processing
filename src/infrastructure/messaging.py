@@ -1,4 +1,3 @@
-import json
 import logging
 from typing import Any
 
@@ -14,5 +13,5 @@ class RabbitMQPublisher(MessagePublisher):
         self._broker = broker
 
     async def publish(self, queue: str, message: dict[str, Any]) -> None:
-        await self._broker.publish(json.dumps(message), queue=queue)
+        await self._broker.publish(message, queue=queue)
         logger.info("Published message to queue=%s", queue)
